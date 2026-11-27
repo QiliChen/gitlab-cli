@@ -118,7 +118,8 @@ gls br --diff                     # branch list with behind/ahead column
 gls br --new feat_x --ref main    # create a branch based on main
 
 gls tag                           # tag list
-gls tag --new v1.2.0 --ref main   # create a tag from main
+gls tag --new v1.2.0 --ref main   # create a tag from main (verifies local branch matches remote)
+gls tag --new v1.2.0 --ref main --compact  # emit single-line JSON envelope
 gls tag --rm v1.2.0               # delete a tag (confirm, -y to skip)
 
 gls diff feat_x                   # feat_x vs default branch + commit list
@@ -131,6 +132,10 @@ gls todo --done all               # mark all todos done
 
 # Outside a repo directory, use -p to specify the project:
 gls mr list -p group/name
+
+# Pass --json or --compact for structured JSON envelopes in scripts / AI agents:
+gls doctor --compact
+gls br --compact
 ```
 
 ## Read-only protected branches

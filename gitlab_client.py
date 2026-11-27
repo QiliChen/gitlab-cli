@@ -24,6 +24,7 @@ from urllib.parse import quote, urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener
 
 CLI_VERSION = "0.5.1"
+SCHEMA_VERSION = 1
 CONFIG_DIR = Path(os.getenv("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "gitlab-cli"
 CONFIG_PATH = CONFIG_DIR / ".env"
 DEFAULT_BASE_URL = "https://gitlab.example.com"
@@ -61,6 +62,41 @@ def paint(text: str, code: str) -> str:
 
 def state_tag(state: str) -> str:
     return paint(state, STATE_COLOR.get(state, "0"))
+
+
+def want_compact(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "compact", False))
+
+
+def want_json(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "json", False) or getattr(args, "compact", False))
+
+
+def emit_json(
+    data: Any,
+    *,
+    ok: bool = True,
+    compact: bool = False,
+    stream: Any = None,
+) -> None:
+    target = sys.stdout if stream is None else stream
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+    }
+    if ok:
+        payload["data"] = data
+    else:
+        payload["error"] = data
+    print(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":") if compact else None,
+            indent=None if compact else 2,
+        ),
+        file=target,
+    )
 
 
 def humanize_time(iso: str | None) -> str:
@@ -314,6 +350,47 @@ def guard_branch_write(branch: str, action: str) -> None:
 
 # ---------- 可复用操作（CLI 与菜单共用） ----------
 
+def check_local_branch_synced(
+    api: GitLab,
+    project: dict[str, Any],
+    ref: str,
+) -> None:
+    """Abort tag creation when the matching local branch diverges from origin/ref."""
+    local_path = project_path_from_git(api.base_url)
+    project_path = str(project.get("path_with_namespace") or "")
+    if not local_path or not project_path or local_path.lower() != project_path.lower():
+        return
+    git = shutil.which("git")
+    if not git:
+        return
+    try:
+        local_res = subprocess.run(
+            [git, "rev-parse", "--verify", "--quiet", f"refs/heads/{ref}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return
+    if local_res.returncode != 0:
+        return
+    local_sha = local_res.stdout.strip()
+    if not local_sha:
+        return
+    try:
+        remote_branch = api.get(
+            f"/projects/{project['id']}/repository/branches/{quote(ref, safe='')}"
+        )
+    except GitLabError:
+        return
+    remote_sha = str(((remote_branch or {}).get("commit") or {}).get("id") or "").strip()
+    if remote_sha and local_sha != remote_sha:
+        raise GitLabError(
+            f"本地分支 {ref} ({local_sha[:8]}) 与远端 {ref} ({remote_sha[:8]}) 不一致，"
+            "可能存在未推送提交或本地落后；请先 git push 再打 Tag（或传入 --allow-unpushed 跳过校验）"
+        )
+
+
 def create_mr(
     api: GitLab,
     project: dict[str, Any],
@@ -439,22 +516,53 @@ def cmd_setup(_: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_doctor(_: argparse.Namespace) -> int:
+def cmd_doctor(args: argparse.Namespace) -> int:
     api = require_api()
     user = api.get("/user")
+    projects = api.get_all("/projects", limit=1, membership="true")
+    if want_json(args):
+        emit_json(
+            {
+                "base_url": api.base_url,
+                "user": {
+                    "id": user.get("id"),
+                    "username": user.get("username"),
+                    "name": user.get("name"),
+                    "state": user.get("state"),
+                },
+                "membership_projects_sample": len(projects),
+                "config_path": str(CONFIG_PATH),
+            },
+            compact=want_compact(args),
+        )
+        return 0
     print(f"地址      {api.base_url}")
     print(f"账号      {user['name']} (@{user['username']}) [{state_tag(user['state'])}]")
-    projects = api.get_all("/projects", limit=1, membership="true")
     print(f"API       正常（可见成员项目 ≥ {len(projects)} 个）")
     print(f"配置      {CONFIG_PATH}")
     return 0
 
 
-def cmd_me(_: argparse.Namespace) -> int:
+def cmd_me(args: argparse.Namespace) -> int:
     api = require_api()
     user = api.get("/user")
+    if want_json(args):
+        emit_json(user, compact=want_compact(args))
+        return 0
     print(json.dumps(user, ensure_ascii=False, indent=2))
     return 0
+
+
+def _project_json_summary(project: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": project.get("id"),
+        "path_with_namespace": project.get("path_with_namespace"),
+        "default_branch": project.get("default_branch"),
+        "last_activity_at": project.get("last_activity_at"),
+        "web_url": project.get("web_url"),
+        "ssh_url_to_repo": project.get("ssh_url_to_repo"),
+        "http_url_to_repo": project.get("http_url_to_repo"),
+    }
 
 
 def project_rows(projects: list[dict[str, Any]]) -> list[list[str]]:
@@ -475,6 +583,9 @@ def cmd_repo(args: argparse.Namespace) -> int:
             "/projects", limit=args.limit,
             membership="true", order_by="last_activity_at",
         )
+        if want_json(args):
+            emit_json([_project_json_summary(p) for p in projects], compact=want_compact(args))
+            return 0
         print_table(project_rows(projects))
         return 0
     if args.repo_action == "search":
@@ -482,6 +593,9 @@ def cmd_repo(args: argparse.Namespace) -> int:
             "/projects", limit=args.limit,
             search=args.keyword, order_by="last_activity_at",
         )
+        if want_json(args):
+            emit_json([_project_json_summary(p) for p in projects], compact=want_compact(args))
+            return 0
         print_table(project_rows(projects))
         if not projects:
             print(f"没有找到与 {args.keyword!r} 匹配的项目")
@@ -498,6 +612,21 @@ def cmd_repo(args: argparse.Namespace) -> int:
         print(project["web_url"])
         return 0
     raise GitLabError("未知 repo 子命令")
+
+
+def _mr_json_summary(mr: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "iid": mr.get("iid"),
+        "title": mr.get("title"),
+        "state": mr.get("state"),
+        "merge_status": mr.get("merge_status"),
+        "source_branch": mr.get("source_branch"),
+        "target_branch": mr.get("target_branch"),
+        "author": (mr.get("author") or {}).get("username"),
+        "assignee": (mr.get("assignee") or {}).get("username"),
+        "updated_at": mr.get("updated_at"),
+        "web_url": mr.get("web_url"),
+    }
 
 
 def mr_row(mr: dict[str, Any]) -> list[str]:
@@ -529,6 +658,9 @@ def cmd_mr(args: argparse.Namespace) -> int:
                 f"/projects/{project['id']}/merge_requests",
                 limit=args.limit, state=args.state,
             )
+        if want_json(args):
+            emit_json([_mr_json_summary(m) for m in mrs], compact=want_compact(args))
+            return 0
         print_table([mr_row(m) for m in mrs])
         if not mrs:
             print(f"没有 {args.state} 状态的 MR")
@@ -539,6 +671,12 @@ def cmd_mr(args: argparse.Namespace) -> int:
 
     if action == "view":
         mr = api.get(f"/projects/{pid}/merge_requests/{args.iid}")
+        if want_json(args):
+            emit_json(
+                {**_mr_json_summary(mr), "description": mr.get("description") or ""},
+                compact=want_compact(args),
+            )
+            return 0
         print(paint(f"!{mr['iid']} {mr['title']}", "1"))
         print(f"状态    {state_tag(mr['state'])}"
               + (f"（merge_status: {mr.get('merge_status')}）" if mr["state"] == "opened" else ""))
@@ -553,6 +691,12 @@ def cmd_mr(args: argparse.Namespace) -> int:
 
     if action == "diff":
         mr = api.get(f"/projects/{pid}/merge_requests/{args.iid}/changes")
+        if want_json(args):
+            emit_json(
+                {"iid": args.iid, "changes": mr.get("changes", [])},
+                compact=want_compact(args),
+            )
+            return 0
         print_diff_changes(mr.get("changes", []))
         return 0
 
@@ -581,12 +725,18 @@ def cmd_mr(args: argparse.Namespace) -> int:
             assignee=args.assignee or "",
             rm_source=bool(args.rm_source),
         )
+        if want_json(args):
+            emit_json(_mr_json_summary(mr), compact=want_compact(args))
+            return 0
         print(f"已创建 {paint('!' + str(mr['iid']), '1;33')} {mr['title']}")
         print(f"链接    {mr['web_url']}")
         return 0
 
     if action == "merge":
         mr = merge_mr(api, project, args.iid, rm_source=bool(args.rm_source))
+        if want_json(args):
+            emit_json(_mr_json_summary(mr), compact=want_compact(args))
+            return 0
         print(f"!{mr['iid']} 已合并：{mr['title']}")
         return 0
 
@@ -594,6 +744,9 @@ def cmd_mr(args: argparse.Namespace) -> int:
         mr = api.put(
             f"/projects/{pid}/merge_requests/{args.iid}", state_event="close"
         )
+        if want_json(args):
+            emit_json(_mr_json_summary(mr), compact=want_compact(args))
+            return 0
         print(f"!{mr['iid']} 已关闭：{mr['title']}")
         return 0
 
@@ -606,6 +759,23 @@ def cmd_br(args: argparse.Namespace) -> int:
     if args.br_new:
         ref = args.ref or project.get("default_branch") or "master"
         branch = create_branch(api, project, args.br_new, ref)
+        if want_json(args):
+            commit = branch.get("commit") or {}
+            emit_json(
+                {
+                    "name": branch["name"],
+                    "ref": ref,
+                    "project": project.get("path_with_namespace"),
+                    "commit": {
+                        "id": commit.get("id"),
+                        "short_id": (commit.get("id") or "")[:8],
+                        "title": commit.get("title"),
+                        "committed_date": commit.get("committed_date"),
+                    },
+                },
+                compact=want_compact(args),
+            )
+            return 0
         print(f"已从 {ref} 创建分支：{branch['name']}")
         return 0
     if args.keyword:
@@ -618,20 +788,50 @@ def cmd_br(args: argparse.Namespace) -> int:
             f"/projects/{project['id']}/repository/branches", limit=args.limit,
         )
     default = project.get("default_branch")
-    diffs: dict[str, str] = {}
+    raw_diffs: dict[str, dict[str, int] | None] = {}
     if args.diff and default:
-        def load(name: str) -> str:
+        def load_diff(name: str) -> dict[str, int] | None:
             if name == default:
-                return paint("基准", "35")
+                return {"behind": 0, "ahead": 0}
             try:
                 behind, ahead = branch_diff(api, project, name, default)
+                return {"behind": behind, "ahead": ahead}
             except GitLabError:
-                return "?"
-            text = f"-{behind}/+{ahead}"
-            return paint(text, "32" if behind == 0 else "33")
+                return None
 
-        print(f"正在计算 {len(branches)} 个分支相对 {default} 的差异…", file=sys.stderr)
-        diffs = parallel_map(load, [b["name"] for b in branches])
+        if not want_json(args):
+            print(f"正在计算 {len(branches)} 个分支相对 {default} 的差异…", file=sys.stderr)
+        raw_diffs = parallel_map(load_diff, [b["name"] for b in branches])
+    if want_json(args):
+        payload = []
+        for br in branches:
+            commit = br.get("commit") or {}
+            entry: dict[str, Any] = {
+                "name": br["name"],
+                "default": br["name"] == default,
+                "merged": bool(br.get("merged")),
+                "commit": {
+                    "id": commit.get("id"),
+                    "short_id": (commit.get("id") or "")[:8],
+                    "title": commit.get("title"),
+                    "committed_date": commit.get("committed_date"),
+                },
+            }
+            if args.diff:
+                entry["diff"] = raw_diffs.get(br["name"])
+            payload.append(entry)
+        emit_json(payload, compact=want_compact(args))
+        return 0
+    diffs: dict[str, str] = {}
+    for name, diff_info in raw_diffs.items():
+        if name == default:
+            diffs[name] = paint("基准", "35")
+        elif diff_info is None:
+            diffs[name] = "?"
+        else:
+            behind = diff_info["behind"]
+            ahead = diff_info["ahead"]
+            diffs[name] = paint(f"-{behind}/+{ahead}", "32" if behind == 0 else "33")
     rows = []
     for br in branches:
         marks = []
@@ -660,10 +860,28 @@ def cmd_tag(args: argparse.Namespace) -> int:
     project = resolve_project(api, args.project)
     if args.tag_new:
         ref = args.ref or project.get("default_branch") or "master"
+        if not getattr(args, "allow_unpushed", False):
+            check_local_branch_synced(api, project, ref)
         tag = create_tag(api, project, args.tag_new, ref, args.message or "")
         commit = tag.get("commit") or {}
+        tag_url = f"{project['web_url']}/tags/{quote(tag['name'], safe='')}"
+        if want_json(args):
+            emit_json(
+                {
+                    "name": tag["name"],
+                    "ref": ref,
+                    "project": project.get("path_with_namespace"),
+                    "commit_id": commit.get("id"),
+                    "short_id": (commit.get("id") or "")[:8],
+                    "committed_date": commit.get("committed_date"),
+                    "message": tag.get("message") or args.message or "",
+                    "url": tag_url,
+                },
+                compact=want_compact(args),
+            )
+            return 0
         print(f"已在 {ref} 打 Tag：{tag['name']}  ({(commit.get('id') or '')[:8]})")
-        print(f"链接    {project['web_url']}/tags/{quote(tag['name'], safe='')}")
+        print(f"链接    {tag_url}")
         committed = (commit.get("committed_date") or "")[:10]
         if committed:
             print(f"提示    tag 列表按 commit 日期（{committed}）排序而非打 tag 时间，"
@@ -676,9 +894,20 @@ def cmd_tag(args: argparse.Namespace) -> int:
             except (EOFError, KeyboardInterrupt):
                 confirm = ""
             if confirm.lower() != "y":
+                if want_json(args):
+                    raise GitLabError("已取消删除 Tag（非交互模式下请传入 -y/--yes）")
                 print("已取消")
                 return 1
         delete_tag(api, project, args.tag_rm)
+        if want_json(args):
+            emit_json(
+                {
+                    "deleted": args.tag_rm,
+                    "project": project.get("path_with_namespace"),
+                },
+                compact=want_compact(args),
+            )
+            return 0
         print(f"Tag 已删除：{args.tag_rm}")
         return 0
     if args.keyword:
@@ -691,6 +920,22 @@ def cmd_tag(args: argparse.Namespace) -> int:
         tags = api.get_all(
             f"/projects/{project['id']}/repository/tags", limit=args.limit,
         )
+    if want_json(args):
+        emit_json(
+            [
+                {
+                    "name": tag["name"],
+                    "commit_id": (tag.get("commit") or {}).get("id"),
+                    "short_id": ((tag.get("commit") or {}).get("id") or "")[:8],
+                    "committed_date": (tag.get("commit") or {}).get("committed_date"),
+                    "message": tag.get("message"),
+                    "title": (tag.get("commit") or {}).get("title"),
+                }
+                for tag in tags
+            ],
+            compact=want_compact(args),
+        )
+        return 0
     rows = []
     for tag in tags:
         commit = tag.get("commit") or {}
@@ -830,22 +1075,38 @@ def require_api() -> GitLab:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    output_parent = argparse.ArgumentParser(add_help=False)
+    output_parent.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="以结构化 JSON 输出",
+    )
+    output_parent.add_argument(
+        "--compact",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="输出单行紧凑 JSON（隐含 --json）",
+    )
+
     parser = argparse.ArgumentParser(
         prog="gls", description="轻量级 GitLab 命令行客户端"
     )
     parser.add_argument("--version", action="version", version=f"gls {CLI_VERSION}")
+    parser.add_argument("--json", action="store_true", help="以结构化 JSON 输出")
+    parser.add_argument("--compact", action="store_true", help="输出单行紧凑 JSON（隐含 --json）")
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("setup", help="交互式配置地址与 token").set_defaults(func=cmd_setup)
-    sub.add_parser("doctor", help="检查连通性与账号").set_defaults(func=cmd_doctor)
-    sub.add_parser("me", help="显示当前账号信息").set_defaults(func=cmd_me)
+    sub.add_parser("doctor", parents=[output_parent], help="检查连通性与账号").set_defaults(func=cmd_doctor)
+    sub.add_parser("me", parents=[output_parent], help="显示当前账号信息").set_defaults(func=cmd_me)
 
-    repo = sub.add_parser("repo", help="项目：list/search/clone/open")
+    repo = sub.add_parser("repo", parents=[output_parent], help="项目：list/search/clone/open")
     repo.set_defaults(func=cmd_repo)
     repo_sub = repo.add_subparsers(dest="repo_action", required=True)
-    r_list = repo_sub.add_parser("list", help="我参与的项目")
+    r_list = repo_sub.add_parser("list", parents=[output_parent], help="我参与的项目")
     r_list.add_argument("-n", "--limit", type=int, default=30)
-    r_search = repo_sub.add_parser("search", help="按关键字搜索项目")
+    r_search = repo_sub.add_parser("search", parents=[output_parent], help="按关键字搜索项目")
     r_search.add_argument("keyword")
     r_search.add_argument("-n", "--limit", type=int, default=30)
     r_clone = repo_sub.add_parser("clone", help="克隆项目")
@@ -855,23 +1116,23 @@ def build_parser() -> argparse.ArgumentParser:
     r_open = repo_sub.add_parser("open", help="浏览器打开项目主页")
     r_open.add_argument("project", nargs="?", help="项目路径（默认取当前目录）")
 
-    mr = sub.add_parser("mr", help="MR：list/view/diff/create/merge/close")
+    mr = sub.add_parser("mr", parents=[output_parent], help="MR：list/view/diff/create/merge/close")
     mr.set_defaults(func=cmd_mr)
     mr_sub = mr.add_subparsers(dest="mr_action", required=True)
-    m_list = mr_sub.add_parser("list", help="MR 列表（默认当前项目 opened）")
+    m_list = mr_sub.add_parser("list", parents=[output_parent], help="MR 列表（默认当前项目 opened）")
     m_list.add_argument("-p", "--project")
     m_list.add_argument("-s", "--state", default="opened",
                         choices=["opened", "merged", "closed", "all"])
     m_list.add_argument("--mine", action="store_true", help="全局：我创建的")
     m_list.add_argument("--assigned", action="store_true", help="全局：指派给我的")
     m_list.add_argument("-n", "--limit", type=int, default=20)
-    m_view = mr_sub.add_parser("view", help="查看 MR 详情")
+    m_view = mr_sub.add_parser("view", parents=[output_parent], help="查看 MR 详情")
     m_view.add_argument("iid", type=int)
     m_view.add_argument("-p", "--project")
-    m_diff = mr_sub.add_parser("diff", help="查看 MR 代码变更")
+    m_diff = mr_sub.add_parser("diff", parents=[output_parent], help="查看 MR 代码变更")
     m_diff.add_argument("iid", type=int)
     m_diff.add_argument("-p", "--project")
-    m_create = mr_sub.add_parser("create", help="创建 MR（默认当前分支 → 默认分支）")
+    m_create = mr_sub.add_parser("create", parents=[output_parent], help="创建 MR（默认当前分支 → 默认分支）")
     m_create.add_argument("-p", "--project")
     m_create.add_argument("--source", help="源分支（默认当前分支）")
     m_create.add_argument("-t", "--target", help="目标分支（默认项目默认分支）")
@@ -879,15 +1140,15 @@ def build_parser() -> argparse.ArgumentParser:
     m_create.add_argument("-d", "--description")
     m_create.add_argument("-a", "--assignee", help="指派人 username")
     m_create.add_argument("--rm-source", action="store_true", help="合并后删除源分支")
-    m_merge = mr_sub.add_parser("merge", help="合并 MR")
+    m_merge = mr_sub.add_parser("merge", parents=[output_parent], help="合并 MR")
     m_merge.add_argument("iid", type=int)
     m_merge.add_argument("-p", "--project")
     m_merge.add_argument("--rm-source", action="store_true")
-    m_close = mr_sub.add_parser("close", help="关闭 MR")
+    m_close = mr_sub.add_parser("close", parents=[output_parent], help="关闭 MR")
     m_close.add_argument("iid", type=int)
     m_close.add_argument("-p", "--project")
 
-    br = sub.add_parser("br", help="分支列表 / 新建分支")
+    br = sub.add_parser("br", parents=[output_parent], help="分支列表 / 新建分支")
     br.set_defaults(func=cmd_br)
     br.add_argument("keyword", nargs="?", help="按关键字过滤")
     br.add_argument("-p", "--project")
@@ -897,7 +1158,7 @@ def build_parser() -> argparse.ArgumentParser:
     br.add_argument("--diff", action="store_true",
                     help="显示相对默认分支的差异（-落后/+领先，逐分支比对较慢）")
 
-    tag = sub.add_parser("tag", help="Tag 列表 / 打 Tag / 删 Tag")
+    tag = sub.add_parser("tag", parents=[output_parent], help="Tag 列表 / 打 Tag / 删 Tag")
     tag.set_defaults(func=cmd_tag)
     tag.add_argument("keyword", nargs="?", help="按关键字过滤")
     tag.add_argument("-p", "--project")
@@ -907,9 +1168,14 @@ def build_parser() -> argparse.ArgumentParser:
     tag.add_argument("-m", "--message", help="Tag 附注（可选）")
     tag.add_argument("--rm", dest="tag_rm", metavar="NAME", help="删除 Tag（需确认）")
     tag.add_argument("-y", "--yes", action="store_true", help="删除时跳过确认")
+    tag.add_argument(
+        "--allow-unpushed",
+        action="store_true",
+        help="允许本地分支与远端不一致时仍从远端分支创建 Tag",
+    )
 
     diff = sub.add_parser(
-        "diff", help="分支比对：落后/领先 + commit 清单（默认比默认分支）"
+        "diff", parents=[output_parent], help="分支比对：落后/领先 + commit 清单（默认比默认分支）"
     )
     diff.set_defaults(func=cmd_diff)
     diff.add_argument("branch", nargs="?", help="要比的分支（默认当前 git 分支）")
@@ -919,13 +1185,13 @@ def build_parser() -> argparse.ArgumentParser:
     diff.add_argument("-f", "--files", action="store_true", help="列出变更文件")
     diff.add_argument("--patch", action="store_true", help="输出完整代码 diff")
 
-    ci = sub.add_parser("ci", help="Pipeline 列表")
+    ci = sub.add_parser("ci", parents=[output_parent], help="Pipeline 列表")
     ci.set_defaults(func=cmd_ci)
     ci.add_argument("-p", "--project")
     ci.add_argument("-r", "--ref", help="按分支过滤")
     ci.add_argument("-n", "--limit", type=int, default=15)
 
-    todo = sub.add_parser("todo", help="待办列表 / 标记完成")
+    todo = sub.add_parser("todo", parents=[output_parent], help="待办列表 / 标记完成")
     todo.set_defaults(func=cmd_todo)
     todo.add_argument("--done", metavar="ID|all", help="标记完成（all 为全部）")
     todo.add_argument("-n", "--limit", type=int, default=20)
@@ -947,6 +1213,14 @@ def main() -> int:
     try:
         return args.func(args)
     except GitLabError as exc:
+        if want_json(args):
+            emit_json(
+                {"code": "gitlab_error", "message": str(exc)},
+                ok=False,
+                compact=want_compact(args),
+                stream=sys.stderr,
+            )
+            return 1
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

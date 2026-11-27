@@ -118,7 +118,8 @@ gls br --diff                     # 分支列表带差异列（-落后/+领先�
 gls br --new feat_x --ref main    # 以 main 为基准拉新分支
 
 gls tag                           # Tag 列表
-gls tag --new v1.2.0 --ref main   # 基于 main 打 Tag
+gls tag --new v1.2.0 --ref main   # 基于 main 打 Tag（默认校验本地与远端分支一致）
+gls tag --new v1.2.0 --ref main --compact  # 输出单行 JSON 信封（同 jks/jms）
 gls tag --rm v1.2.0               # 删 Tag（需确认，-y 跳过）
 
 gls diff feat_x                   # feat_x 相对默认分支的差异 + commit 清单
@@ -131,6 +132,10 @@ gls todo --done all               # 全部标记完成
 
 # 不在仓库目录时用 -p 指定项目：
 gls mr list -p group/name
+
+# 脚本或 AI Agent 调用可加 --json / --compact 输出结构化 JSON 信封：
+gls doctor --compact
+gls br --compact
 ```
 
 ## 只读保护分支
